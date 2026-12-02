@@ -1,0 +1,117 @@
+name: Build MargyCode APK
+
+# Clones narezany/MargyCode, builds its engine (opencode, Claude loader, proot, llama.cpp)
+# with the same scripts the project ships, then assembles and signs the release APK.
+# The official keys/margycode.jks is not in the repository, so the APK here is signed
+# with a throwaway key generated during the run: it installs, but it cannot update the official app.
+
+on:
+  push:
+    branches: ["arena/**"]
+  workflow_dispatch:
+    inputs:
+      margy_ref:
+        description: "MargyCode branch, tag or commit"
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      MARGY_REPO: https://git.narez.xyz/narezany/MargyCode.git
+      MARGY_REF: ${{ inputs.margy_ref || 'main' }}
+      NDK_VERSION: 28.1.13356709
+      BUILD_TOOLS: 35.0.0
+    steps:
+      - name: Checkout this repo (workflow only)
+        uses: actions/checkout@v4
+
+      - name: Clone MargyCode
+        run: |
+          git clone --depth 1 --branch "$MARGY_REF" "$MARGY_REPO" MargyCode || \
+            { git clone "$MARGY_REPO" MargyCode && git -C MargyCode checkout "$MARGY_REF"; }
+          git -C MargyCode log --oneline -1
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Android SDK, NDK and build tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "platforms;android-35" "build-tools;${BUILD_TOOLS}" \
+            "ndk;${NDK_VERSION}" "cmake;3.22.1" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Engine tools (ninja, musl, python, proot deps)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build make unzip python3 git curl
+
+      - name: Build llama-server (both CPU variants)
+        working-directory: MargyCode
+        env:
+          NDK: ${{ env.ANDROID_NDK_HOME }}
+          NINJA: /usr/bin/ninja
+        run: sh engine/build-llama.sh
+
+      - name: Build opencode (Bun for Android)
+        working-directory: MargyCode
+        run: sh engine/build-engine.sh
+
+      - name: Build proot and loader
+        working-directory: MargyCode
+        env:
+          NDK: ${{ env.ANDROID_NDK_HOME }}
+        run: sh engine/build-linux.sh
+
+      - name: Build musl loader and Claude wrapper
+        working-directory: MargyCode
+        run: sh engine/build-loader.sh
+
+      - name: Build release APK (unsigned)
+        working-directory: MargyCode
+        run: gradle --no-daemon -q :app:assembleRelease
+
+      - name: Align and sign with a throwaway key
+        working-directory: MargyCode
+        run: |
+          set -e
+          bt="$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS"
+          version=$(grep -o 'versionName = "[^"]*"' app/build.gradle.kts | cut -d'"' -f2)
+          mkdir -p out
+          "$bt/zipalign" -p -f 4 app/build/outputs/apk/release/app-release-unsigned.apk out/aligned.apk
+          keytool -genkeypair -v -keystore out/ci.jks -storepass ci-throwaway -keypass ci-throwaway \
+            -alias margycode -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=MargyCode CI build" > /dev/null 2>&1
+          "$bt/apksigner" sign --ks out/ci.jks --ks-key-alias margycode \
+            --ks-pass pass:ci-throwaway --key-pass pass:ci-throwaway \
+            --out "out/margycode-${version}-ci.apk" out/aligned.apk
+          "$bt/apksigner" verify --print-certs "out/margycode-${version}-ci.apk" | head -3
+          sha256sum "out/margycode-${version}-ci.apk" | tee out/SHA256SUMS
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: margycode-apk
+          path: |
+            MargyCode/out/*.apk
+            MargyCode/out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
